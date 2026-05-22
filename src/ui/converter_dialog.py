@@ -1,7 +1,8 @@
 """変換ダイアログ — PDF⇔画像・テキスト抽出"""
 
 import os
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
     QVBoxLayout,
@@ -20,20 +21,32 @@ from PySide6.QtWidgets import (
     QListWidget,
     QAbstractItemView,
     QListWidgetItem,
+    QLineEdit,
+    QCheckBox,
+    QSlider,
+    QProgressDialog,
 )
 
-from src.core.converter import pdf_to_images, images_to_pdf, extract_text
+from src.core.converter import export_pages_as_images, images_to_pdf, extract_text
+from src.utils.page_range_parser import parse_page_range
 
 
 class ConverterDialog(QDialog):
     """変換ダイアログ"""
 
-    def __init__(self, file_path: str = "", page_count: int = 0, parent=None):
+    def __init__(
+        self,
+        file_path: str = "",
+        page_count: int = 0,
+        current_page: int = 0,
+        parent=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("変換")
-        self.setMinimumSize(520, 480)
+        self.setMinimumSize(560, 560)
         self._file_path = file_path
         self._page_count = page_count
+        self._current_page = current_page  # 0-indexed
         self._init_ui()
 
     def _init_ui(self):
@@ -55,18 +68,80 @@ class ConverterDialog(QDialog):
         export_file_group.setLayout(ef_layout)
         export_layout.addWidget(export_file_group)
 
+        # ページ指定
+        page_group = QGroupBox("ページ指定")
+        pg_layout = QVBoxLayout()
+        pg_input_layout = QHBoxLayout()
+        self._export_page_spec = QLineEdit()
+        self._export_page_spec.setPlaceholderText("例: 1,3-5,8")
+        if self._page_count > 0:
+            self._export_page_spec.setText(f"1-{self._page_count}")
+        pg_input_layout.addWidget(self._export_page_spec, 1)
+        cur_btn = QPushButton("現在のページ")
+        cur_btn.clicked.connect(self._set_current_page)
+        pg_input_layout.addWidget(cur_btn)
+        pg_layout.addLayout(pg_input_layout)
+        self._export_all_check = QCheckBox("全ページを書き出し")
+        self._export_all_check.toggled.connect(self._on_all_pages_toggled)
+        pg_layout.addWidget(self._export_all_check)
+        page_group.setLayout(pg_layout)
+        export_layout.addWidget(page_group)
+
+        # 出力設定
         export_settings = QGroupBox("設定")
         es_layout = QFormLayout()
 
         self._export_format = QComboBox()
         self._export_format.addItems(["PNG", "JPEG"])
+        self._export_format.currentTextChanged.connect(self._on_format_changed)
         es_layout.addRow("フォーマット:", self._export_format)
 
-        self._export_dpi = QSpinBox()
-        self._export_dpi.setRange(72, 600)
-        self._export_dpi.setValue(150)
-        self._export_dpi.setSuffix(" DPI")
-        es_layout.addRow("解像度:", self._export_dpi)
+        self._export_dpi = QComboBox()
+        self._export_dpi.addItems(["72", "150", "300", "600"])
+        self._export_dpi.setCurrentText("150")
+        es_layout.addRow("解像度 (DPI):", self._export_dpi)
+
+        self._export_color = QComboBox()
+        self._export_color.addItems(["RGB", "グレースケール"])
+        es_layout.addRow("カラーモード:", self._export_color)
+
+        # JPEG品質
+        quality_layout = QHBoxLayout()
+        self._export_quality = QSlider(Qt.Orientation.Horizontal)
+        self._export_quality.setRange(1, 100)
+        self._export_quality.setValue(90)
+        self._export_quality_label = QLabel("90")
+        self._export_quality.valueChanged.connect(
+            lambda v: self._export_quality_label.setText(str(v))
+        )
+        quality_layout.addWidget(self._export_quality, 1)
+        quality_layout.addWidget(self._export_quality_label)
+        es_layout.addRow("JPEG品質:", quality_layout)
+
+        # PNG透過
+        self._export_alpha = QCheckBox("透過背景 (PNGのみ)")
+        es_layout.addRow("", self._export_alpha)
+
+        # ファイル名
+        default_prefix = (
+            os.path.splitext(os.path.basename(self._file_path))[0]
+            if self._file_path
+            else ""
+        )
+        self._export_prefix = QLineEdit(default_prefix)
+        self._export_prefix.setPlaceholderText("出力ファイル名のプレフィックス")
+        self._export_prefix.textChanged.connect(self._update_filename_preview)
+        es_layout.addRow("ファイル名プレフィックス:", self._export_prefix)
+
+        self._export_digits = QSpinBox()
+        self._export_digits.setRange(1, 6)
+        self._export_digits.setValue(3)
+        self._export_digits.valueChanged.connect(self._update_filename_preview)
+        es_layout.addRow("連番桁数:", self._export_digits)
+
+        self._filename_preview_label = QLabel("")
+        self._filename_preview_label.setStyleSheet("color: gray;")
+        es_layout.addRow("ファイル名サンプル:", self._filename_preview_label)
 
         export_settings.setLayout(es_layout)
         export_layout.addWidget(export_settings)
@@ -76,6 +151,10 @@ class ConverterDialog(QDialog):
         export_layout.addWidget(export_btn, alignment=Qt.AlignmentFlag.AlignRight)
         export_layout.addStretch()
         tabs.addTab(export_tab, "PDF → 画像")
+
+        # 初期状態反映
+        self._on_format_changed(self._export_format.currentText())
+        self._update_filename_preview()
 
         # タブ2: 画像 → PDF
         import_tab = QWidget()
@@ -150,22 +229,156 @@ class ConverterDialog(QDialog):
         if path:
             self._file_path = path
             self._export_file_label.setText(path)
+            # ページ数を再取得してデフォルト値を更新
+            try:
+                import fitz
+                with fitz.open(path) as doc:
+                    self._page_count = len(doc)
+                if not self._export_all_check.isChecked():
+                    self._export_page_spec.setText(f"1-{self._page_count}")
+            except Exception:
+                pass
+            if not self._export_prefix.text().strip():
+                self._export_prefix.setText(os.path.splitext(os.path.basename(path))[0])
+            self._update_filename_preview()
+
+    def _set_current_page(self):
+        if self._page_count <= 0:
+            QMessageBox.information(self, "情報", "PDFが読み込まれていません。")
+            return
+        self._export_all_check.setChecked(False)
+        self._export_page_spec.setText(str(self._current_page + 1))
+
+    def _on_all_pages_toggled(self, checked: bool):
+        self._export_page_spec.setEnabled(not checked)
+        if checked and self._page_count > 0:
+            self._export_page_spec.setText(f"1-{self._page_count}")
+
+    def _on_format_changed(self, text: str):
+        is_jpeg = text.upper() == "JPEG"
+        self._export_quality.setEnabled(is_jpeg)
+        self._export_quality_label.setEnabled(is_jpeg)
+        self._export_alpha.setEnabled(not is_jpeg)
+        self._update_filename_preview()
+
+    def _update_filename_preview(self):
+        prefix = self._export_prefix.text().strip() or "output"
+        digits = self._export_digits.value()
+        ext = "jpg" if self._export_format.currentText().upper() == "JPEG" else "png"
+        sample = f"{prefix}_page_{1:0{digits}d}.{ext}"
+        self._filename_preview_label.setText(sample)
 
     def _execute_export(self):
         file_path = self._file_path or self._export_file_label.text()
         if not file_path or not os.path.isfile(file_path):
             QMessageBox.warning(self, "警告", "PDFファイルを選択してください。")
             return
+
+        # ページ数を確認
+        try:
+            import fitz
+            with fitz.open(file_path) as doc:
+                total = len(doc)
+        except Exception as e:
+            QMessageBox.critical(self, "エラー", f"PDFを開けませんでした:\n{e}")
+            return
+
+        # ページ指定をパース
+        if self._export_all_check.isChecked():
+            pages = list(range(total))
+        else:
+            try:
+                pages = parse_page_range(self._export_page_spec.text(), total)
+            except ValueError as e:
+                QMessageBox.warning(self, "ページ指定エラー", str(e))
+                return
+
+        if not pages:
+            QMessageBox.warning(self, "警告", "書き出すページがありません。")
+            return
+
         output_dir = QFileDialog.getExistingDirectory(self, "出力先フォルダ")
         if not output_dir:
             return
-        fmt = self._export_format.currentText().lower()
-        dpi = self._export_dpi.value()
+
+        fmt = self._export_format.currentText().lower()  # "png" or "jpeg"
+        dpi = int(self._export_dpi.currentText())
+        color_mode = "gray" if self._export_color.currentText() == "グレースケール" else "rgb"
+        quality = self._export_quality.value()
+        alpha = self._export_alpha.isChecked()
+        prefix = self._export_prefix.text().strip() or None
+        digits = self._export_digits.value()
+
+        # 既存ファイル衝突チェック
+        ext = "jpg" if fmt == "jpeg" else "png"
+        base_name = prefix or os.path.splitext(os.path.basename(file_path))[0]
+        conflicts = [
+            os.path.join(output_dir, f"{base_name}_page_{p + 1:0{digits}d}.{ext}")
+            for p in pages
+            if os.path.exists(
+                os.path.join(output_dir, f"{base_name}_page_{p + 1:0{digits}d}.{ext}")
+            )
+        ]
+        if conflicts:
+            ret = QMessageBox.question(
+                self,
+                "上書き確認",
+                f"{len(conflicts)} 件のファイルが既に存在します。上書きしますか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ret != QMessageBox.StandardButton.Yes:
+                return
+
+        # 進捗ダイアログ
+        progress = QProgressDialog("画像をエクスポート中...", "キャンセル", 0, len(pages), self)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        def _cb(done: int, total_n: int) -> bool:
+            progress.setMaximum(total_n)
+            progress.setValue(done)
+            from PySide6.QtWidgets import QApplication
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
         try:
-            count = pdf_to_images(file_path, output_dir, fmt=fmt, dpi=dpi)
-            QMessageBox.information(self, "完了", f"{count}ページを画像に変換しました。\n{output_dir}")
+            outputs = export_pages_as_images(
+                input_path=file_path,
+                output_dir=output_dir,
+                pages=pages,
+                fmt=fmt,
+                dpi=dpi,
+                color_mode=color_mode,
+                jpeg_quality=quality,
+                png_alpha=alpha,
+                filename_prefix=prefix,
+                digits=digits,
+                overwrite=True,
+                progress_callback=_cb,
+            )
         except Exception as e:
+            progress.close()
             QMessageBox.critical(self, "エラー", f"変換に失敗しました:\n{e}")
+            return
+
+        progress.close()
+
+        if progress.wasCanceled():
+            QMessageBox.information(
+                self,
+                "中断",
+                f"中断しました。{len(outputs)} 件のファイルが出力されています。",
+            )
+        else:
+            ret = QMessageBox.question(
+                self,
+                "完了",
+                f"{len(outputs)} ページを画像に変換しました。\n出力フォルダを開きますか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ret == QMessageBox.StandardButton.Yes:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(output_dir))
 
     # ── 画像 → PDF ──
     def _add_images(self):

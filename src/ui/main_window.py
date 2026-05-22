@@ -677,7 +677,8 @@ class MainWindow(QMainWindow):
     def _on_converter(self):
         file_path = self._document.file_path if self._document.is_open else ""
         page_count = self._document.page_count if self._document.is_open else 0
-        dialog = ConverterDialog(file_path, page_count, self)
+        current_page = self._document.current_page if self._document.is_open else 0
+        dialog = ConverterDialog(file_path, page_count, current_page, self)
         dialog.exec()
 
     # ─── バッチ処理 ──────────────────────────────────────
